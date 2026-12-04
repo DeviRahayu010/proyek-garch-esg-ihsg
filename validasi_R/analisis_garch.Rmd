@@ -1,0 +1,521 @@
+---
+title: "Perbandingan GARCH dan GJR-GARCH dengan Inovasi Gaussian dan Student-t pada Return Indeks ESG dan IHSG (2021–2026)"
+subtitle: "Projek Sains Data (SD25-41002) – Kelompok 5"
+output:
+  word_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 120)
+```
+
+Dokumen ini menjalankan seluruh analisis secara berurutan dan mencakup unsur **Pelaksanaan Proyek**: (1) pengumpulan data, (2) EDA termasuk korelasi, (3) preprocessing (missing values, outlier, feature engineering, train-test split), dan (4) pengembangan model (baseline, eksperimen empat model, pemilihan orde, performa model akhir termasuk evaluasi out-of-sample). Unsur yang tidak berlaku (encoding, scaling, imbalanced data) dijelaskan di subbab Preprocessing tambahan.
+
+**Paket yang dibutuhkan** : `install.packages(c("rugarch", "urca", "moments", "knitr"))`
+
+```{r}
+library(rugarch)   # estimasi GARCH / GJR-GARCH
+library(urca)      # uji ADF dengan pemilihan lag AIC
+library(moments)   # skewness, kurtosis, Jarque-Bera
+library(knitr)
+
+# NULL  -> unduh otomatis dari GitHub (butuh internet)
+# "folder" -> pakai CSV lokal (SRI-KEHATI.csv, ESGQKEHATI.csv, dst.)
+DATA_DIR <- NULL
+BASE_URL <- "https://raw.githubusercontent.com/Pholenk/IDX-Dataset/main/dataset/indices/csv/%s.csv"
+INDEKS   <- c("SRI-KEHATI", "ESGQKEHATI", "ESGSKEHATI", "IDXESGL", "COMPOSITE")
+NAMA     <- c("SRI-KEHATI", "ESGQKEHATI", "ESGSKEHATI", "IDXESGL", "IHSG")
+START    <- as.Date("2021-12-20")
+END      <- as.Date("2026-05-29")
+ALPHA    <- 0.05        # tingkat signifikansi
+LAGS_LB  <- c(10, 20)   # lag Ljung-Box
+LAG_ARCH <- 10          # lag ARCH-LM
+HARI_THN <- 252         # hari perdagangan per tahun (annualisasi)
+TEST_FRAC <- 0.20       # porsi data uji (urut waktu, bagian akhir)
+OUT      <- "hasil_R"
+dir.create(OUT, showWarnings = FALSE)
+
+simpan <- function(df, nama) write.csv(df, file.path(OUT, paste0("tabel_", nama, ".csv")),
+                                       row.names = FALSE)
+tampil <- function(df, d = 4, ...) kable(df, digits = d, row.names = FALSE, ...)
+```
+
+# Impor dataset gabungan
+
+Setiap file diurutkan menaik berdasarkan tanggal, dibatasi pada periode penelitian, lalu digabung pada tanggal perdagangan yang sama di kelima indeks.
+
+```{r impor}
+baca_close <- function(k) {
+  src <- if (!is.null(DATA_DIR) && file.exists(file.path(DATA_DIR, paste0(k, ".csv"))))
+    file.path(DATA_DIR, paste0(k, ".csv")) else sprintf(BASE_URL, k)
+  d <- read.csv(src, stringsAsFactors = FALSE, fileEncoding = "UTF-8-BOM")
+  # file IHSG dari kelompok memakai koma sebagai pemisah desimal
+  if (is.character(d$Close)) d$Close <- as.numeric(gsub(",", ".", d$Close, fixed = TRUE))
+  data.frame(Date = as.Date(d$Date), Close = as.numeric(d$Close))
+}
+lst <- lapply(INDEKS, baca_close); names(lst) <- NAMA
+for (k in NAMA) {
+  lst[[k]] <- lst[[k]][order(lst[[k]]$Date), ]
+  lst[[k]] <- lst[[k]][lst[[k]]$Date >= START & lst[[k]]$Date <= END, ]
+  colnames(lst[[k]])[2] <- k
+}
+gab <- Reduce(function(a, b) merge(a, b, by = "Date"), lst)
+gab <- gab[order(gab$Date), ]
+write.csv(gab, file.path(OUT, "dataset_gabungan.csv"), row.names = FALSE)
+head(gab)
+```
+
+# Pemeriksaan tipe data dan perhitungan return
+
+```{r tipe-data}
+stopifnot(inherits(gab$Date, "Date"), all(sapply(gab[NAMA], is.numeric)),
+          !anyNA(gab), all(gab[NAMA] > 0), !is.unsorted(gab$Date), !anyDuplicated(gab$Date))
+str(gab)
+
+# log return dalam persen: r_t = 100 * ln(P_t / P_{t-1})
+ret <- as.data.frame(lapply(gab[NAMA], function(p) 100 * diff(log(p))), check.names = FALSE)
+names(ret) <- NAMA   # pertahankan nama asli ("SRI-KEHATI" tidak diubah menjadi "SRI.KEHATI")
+tgl <- gab$Date[-1]
+cat(sprintf("Tanggal bersama: %d (%s s.d. %s)\nObservasi return per indeks: %d\n",
+            nrow(gab), min(gab$Date), max(gab$Date), nrow(ret)))
+```
+
+# Grafik return lima indeks
+
+```{r grafik-return, fig.width=8, fig.height=6}
+for (k in NAMA) {
+  op <- par(mfrow = c(2, 1), mar = c(3, 5, 3, 1), cex.main = 1.4, cex.axis = 1.2, cex.lab = 1.2, las = 1)
+  plot(gab$Date, gab[[k]], type = "l", col = "#1f77b4", lwd = 2, xlab = "", ylab = "Close",
+       main = paste(k, "- harga penutupan"))
+  grid(col = "grey85", lty = 1)
+  plot(tgl, ret[[k]], type = "l", col = "#d62728", lwd = 1.2, xlab = "", ylab = "Return (%)",
+       main = paste(k, "- log return harian (%)"))
+  abline(h = 0, col = "grey30", lty = 2)
+  grid(col = "grey85", lty = 1)
+  par(op)
+}
+```
+
+# Grafik distribusi return
+
+```{r grafik-distribusi, fig.width=9, fig.height=4.5}
+for (k in NAMA) {
+  op <- par(mfrow = c(1, 2), mar = c(4.5, 5, 3.5, 1), cex.main = 1.4, cex.axis = 1.2, cex.lab = 1.2)
+  hist(ret[[k]], breaks = 50, freq = FALSE, main = paste(k, "- histogram"), xlab = "Return (%)", col = "#9ecae1", border = "white")
+  curve(dnorm(x, mean(ret[[k]]), sd(ret[[k]])), add = TRUE, lwd = 2.5, col = "#d62728")
+  qqnorm(ret[[k]], main = paste(k, "- Q-Q plot"), pch = 16, cex = 0.7, col = "#1f77b4")
+  qqline(ret[[k]], col = "#d62728", lwd = 2)
+  par(op)
+}
+```
+
+ACF/PACF return dan ACF kuadrat return (dasar penentuan persamaan mean dan indikasi efek ARCH):
+
+```{r acf-pacf, fig.width=10, fig.height=4}
+for (k in NAMA) {
+  op <- par(mfrow = c(1, 3), mar = c(4.5, 4.5, 4, 1), cex.main = 1.3, cex.axis = 1.2, cex.lab = 1.2, oma = c(0, 0, 2, 0))
+  acf(ret[[k]],   lag.max = 30, main = "ACF return", lwd = 2)
+  pacf(ret[[k]],  lag.max = 30, main = "PACF return", lwd = 2)
+  acf(ret[[k]]^2, lag.max = 30, main = "ACF kuadrat return", lwd = 2)
+  mtext(k, outer = TRUE, font = 2, cex = 1.3)
+  par(op)
+}
+```
+
+# Statistik deskriptif (validasi)
+
+```{r deskriptif}
+deskriptif <- data.frame(
+  Statistik = c("N", "Mean", "Median", "Std", "Min", "Max", "Skewness", "Kurtosis"),
+  sapply(NAMA, function(k) { x <- ret[[k]]
+  c(length(x), mean(x), median(x), sd(x), min(x), max(x), skewness(x), kurtosis(x)) }),
+  check.names = FALSE)
+simpan(deskriptif, "deskriptif")
+tampil(deskriptif, 3)
+```
+
+Kurtosis di sini adalah kurtosis biasa (distribusi normal = 3).
+
+# Analisis korelasi
+
+Korelasi Pearson antar return harian lima indeks.
+
+```{r korelasi}
+tab_kor <- round(cor(ret), 3)
+simpan(data.frame(Indeks = rownames(tab_kor), tab_kor, check.names = FALSE), "korelasi")
+kable(tab_kor)
+image(1:5, 1:5, tab_kor[, 5:1], col = hcl.colors(20, "Blues", rev = TRUE), axes = FALSE,
+      xlab = "", ylab = "", main = "Korelasi return harian")
+axis(1, 1:5, NAMA, las = 2, cex.axis = .8); axis(2, 1:5, rev(NAMA), las = 2, cex.axis = .8)
+```
+
+# Uji stasioneritas (ADF)
+
+H~0~: terdapat akar unit. Regresi dengan konstanta; lag dipilih berdasarkan AIC. Paket `urca` melaporkan statistik uji dan nilai kritis (tanpa p-value).
+
+```{r adf}
+tab_adf <- do.call(rbind, lapply(NAMA, function(k) {
+  x <- ret[[k]]
+  maxlag <- floor(12 * (length(x) / 100)^0.25)
+  u <- ur.df(x, type = "drift", lags = maxlag, selectlags = "AIC")
+  st <- u@teststat[1, "tau2"]; cv <- u@cval["tau2", c("1pct", "5pct")]
+  data.frame(Indeks = k, Statistik_ADF = st, Kritis_1 = cv[1], Kritis_5 = cv[2],
+             Lag_maks = u@lags,
+             Keputusan = ifelse(st < cv[2], "Tolak H0 (stasioner)", "Gagal tolak H0"))
+}))
+simpan(tab_adf, "adf")
+tampil(tab_adf, 3)
+```
+
+# Uji efek ARCH (ARCH-LM) dan Ljung-Box
+
+H~0~ ARCH-LM: tidak ada efek ARCH sampai lag yang diuji.
+
+```{r arch-lm}
+arch_lm <- function(e, m = LAG_ARCH) {
+  e2 <- e^2; n <- length(e2)
+  X <- sapply(1:m, function(i) e2[(m + 1 - i):(n - i)])
+  r2 <- summary(lm(e2[(m + 1):n] ~ X))$r.squared
+  stat <- (n - m) * r2
+  c(stat = stat, p = pchisq(stat, m, lower.tail = FALSE))
+}
+lb_p <- function(x, lag) Box.test(x, lag = lag, type = "Ljung-Box")$p.value
+
+tab_arch <- do.call(rbind, lapply(NAMA, function(k) {
+  x <- ret[[k]]; a <- arch_lm(x - mean(x))
+  data.frame(Indeks = k,
+             LB_ret_Q10_p = lb_p(x, 10), LB_ret_Q20_p = lb_p(x, 20),
+             LB_ret2_Q10_p = lb_p(x^2, 10), LB_ret2_Q20_p = lb_p(x^2, 20),
+             ARCH_LM_stat = a["stat"], ARCH_LM_p = a["p"],
+             Keputusan = ifelse(a["p"] < ALPHA, "Ada efek ARCH", "Tidak ada efek ARCH"))
+}))
+simpan(tab_arch, "arch_lm")
+tampil(tab_arch, 4)
+```
+
+# Uji normalitas (Jarque-Bera)
+
+```{r jb}
+tab_jb <- do.call(rbind, lapply(NAMA, function(k) {
+  j <- jarque.test(ret[[k]])
+  data.frame(Indeks = k, JB = unname(j$statistic), p_value = j$p.value,
+             Skewness = skewness(ret[[k]]), Kurtosis = kurtosis(ret[[k]]),
+             Keputusan = ifelse(j$p.value < ALPHA, "Tolak H0 (tidak normal)", "Gagal tolak H0"))
+}))
+simpan(tab_jb, "jarque_bera")
+tampil(tab_jb, 4)
+```
+
+# Preprocessing tambahan
+
+## Missing values
+
+```{r missing}
+cat("Nilai hilang pada harga :", sum(is.na(gab[NAMA])), "\n")
+cat("Nilai hilang pada return:", sum(is.na(ret)), "\n")
+```
+
+Tidak ada nilai hilang, sehingga imputasi atau penghapusan baris tidak diperlukan.
+
+## Outlier
+
+Outlier dideteksi dengan \|z\| \> 3 dan batas IQR. **Outlier tidak dihapus atau dipotong**: hari ekstrem adalah bagian dari proses volatilitas yang dimodelkan (ekor tebal dan volatility clustering); ekor ditangani lewat distribusi Student-t.
+
+```{r outlier}
+tab_out <- do.call(rbind, lapply(NAMA, function(k) {
+  x <- ret[[k]]; q <- quantile(x, c(.25, .75)); iqr <- q[2] - q[1]
+  di_luar <- sum(x < q[1] - 1.5 * iqr | x > q[2] + 1.5 * iqr)
+  data.frame(Indeks = k, Jumlah_abs_z_gt_3 = sum(abs(scale(x)) > 3),
+             Di_luar_IQR = di_luar, Persen_IQR = 100 * di_luar / length(x),
+             Min = min(x), Tgl_min = as.character(tgl[which.min(x)]),
+             Max = max(x), Tgl_max = as.character(tgl[which.max(x)]))
+}))
+simpan(tab_out, "outlier")
+tampil(tab_out, 3)
+```
+
+## Feature engineering, encoding, scaling, imbalanced data
+
+- Feature engineering: satu-satunya fitur turunan adalah log return harian (bagian sebelumnya).
+- Encoding: tidak dilakukan; semua variabel numerik.
+- Scaling: tidak dilakukan tambahan; return sudah dalam persen (skala sekitar 1).
+- Imbalanced data: tidak berlaku; penelitian ini bukan klasifikasi.
+
+## Train-test split
+
+Pembagian berurutan menurut waktu (80% awal latih, 20% akhir uji), tanpa pengacakan. Data latih dipakai untuk evaluasi peramalan; estimasi utama memakai seluruh sampel.
+
+```{r split}
+n_test  <- round(nrow(ret) * TEST_FRAC); n_train <- nrow(ret) - n_test
+idx_tr  <- seq_len(n_train); idx_te <- n_train + seq_len(n_test)
+cat(sprintf("Latih: %d obs (%s s.d. %s)\nUji  : %d obs (%s s.d. %s)\n",
+            n_train, tgl[min(idx_tr)], tgl[max(idx_tr)],
+            n_test,  tgl[min(idx_te)], tgl[max(idx_te)]))
+```
+
+# Estimasi GARCH(1,1) dan GJR-GARCH(1,1)
+
+Empat kombinasi untuk setiap indeks (GARCH/GJR-GARCH × Gaussian/Student-t), dengan persamaan mean konstan. Galat baku yang dilaporkan adalah galat baku robust (QMLE).
+
+```{r estimasi}
+VAR_MODEL <- c("GARCH" = "sGARCH", "GJR-GARCH" = "gjrGARCH")
+DIST      <- c("Gaussian" = "norm", "Student-t" = "std")  # "std" = Student-t terstandarisasi
+
+fit_model <- function(x, vm, ds, ar = 0) {
+  spec <- ugarchspec(
+    variance.model = list(model = VAR_MODEL[[vm]], garchOrder = c(1, 1)),
+    mean.model     = list(armaOrder = c(ar, 0), include.mean = TRUE),
+    distribution.model = DIST[[ds]])
+  tryCatch(ugarchfit(spec, data = x, solver = "hybrid"), error = function(e) NULL)
+}
+
+hasil <- list(); param_rows <- list(); eval_rows <- list(); diag_rows <- list()
+for (k in NAMA) for (vm in names(VAR_MODEL)) for (ds in names(DIST)) {
+  nm <- paste0(vm, "-", ds); x <- ret[[k]]
+  f <- fit_model(x, vm, ds)
+  if (is.null(f)) { cat("GAGAL:", k, nm, "\n"); next }
+  hasil[[paste(k, nm)]] <- f
+  
+  cf <- coef(f); mc <- f@fit$robust.matcoef
+  ll <- as.numeric(likelihood(f)); kpar <- length(cf); n <- length(x)
+  a <- unname(cf["alpha1"]); b <- unname(cf["beta1"]); w <- unname(cf["omega"])
+  g <- if ("gamma1" %in% names(cf)) unname(cf["gamma1"]) else NA
+  pers <- a + b + ifelse(is.na(g), 0, g / 2)
+  valid <- (w > 0) && (a >= 0) && (b >= 0) && (is.na(g) || (a + g >= 0))
+  
+  param_rows[[length(param_rows) + 1]] <- data.frame(
+    Indeks = k, Model = nm, Parameter = rownames(mc), Estimasi = mc[, 1],
+    Std_Error = mc[, 2], t_stat = mc[, 3], p_value = mc[, 4], row.names = NULL)
+  
+  z <- as.numeric(residuals(f, standardize = TRUE))
+  lbz  <- sapply(LAGS_LB, function(l) lb_p(z, l))
+  lbz2 <- sapply(LAGS_LB, function(l) lb_p(z^2, l))
+  alm  <- arch_lm(z)["p"]
+  lolos <- all(c(lbz, lbz2, alm) > ALPHA)
+  diag_rows[[length(diag_rows) + 1]] <- data.frame(
+    Indeks = k, Model = nm, LB_z_Q10_p = lbz[1], LB_z_Q20_p = lbz[2],
+    LB_z2_Q10_p = lbz2[1], LB_z2_Q20_p = lbz2[2], ARCH_LM_p = alm, Lulus = lolos)
+  
+  eval_rows[[length(eval_rows) + 1]] <- data.frame(
+    Indeks = k, Model = nm, LogLik = ll, AIC = -2 * ll + 2 * kpar,
+    BIC = -2 * ll + kpar * log(n), Persistensi = pers,
+    Half_life = ifelse(pers < 1, log(0.5) / log(pers), NA),
+    nu = ifelse("shape" %in% names(cf), unname(cf["shape"]), NA),
+    gamma = g, gamma_p = ifelse(is.na(g), NA, mc["gamma1", 4]),
+    Konvergen = f@fit$convergence == 0, Valid = valid, Stasioner = pers < 1,
+    Lulus_diagnostik = lolos)
+}
+tab_param <- do.call(rbind, param_rows)
+tab_diag  <- do.call(rbind, diag_rows)
+tab_eval  <- do.call(rbind, eval_rows)
+simpan(tab_param, "parameter"); simpan(tab_diag, "diagnostik")
+tampil(tab_param, 4)
+```
+
+# Baseline model
+
+Baseline: GARCH(1,1) dengan inovasi Gaussian. Model lain dibandingkan terhadap baseline ini.
+
+```{r baseline}
+tab_base <- tab_eval[tab_eval$Model == "GARCH-Gaussian", c("Indeks", "LogLik", "AIC", "BIC", "Persistensi")]
+simpan(tab_base, "baseline")
+tampil(tab_base)
+```
+
+# Evaluasi dan pemilihan model
+
+Model dibandingkan di dalam satu indeks. Model yang layak adalah yang konvergen, parameternya valid dan stasioner, serta lulus diagnostik residual; di antaranya dipilih BIC terendah (AIC dan log-likelihood sebagai pembanding).
+
+```{r evaluasi}
+tab_eval$Layak <- with(tab_eval, Konvergen & Valid & Stasioner & Lulus_diagnostik)
+simpan(tab_eval, "evaluasi_model")
+tampil(tab_eval[, c("Indeks", "Model", "LogLik", "AIC", "BIC", "Persistensi",
+                    "Half_life", "nu", "gamma", "gamma_p", "Layak")], 3)
+```
+
+```{r terpilih}
+terbaik <- do.call(rbind, lapply(NAMA, function(k) {
+  e <- tab_eval[tab_eval$Indeks == k, ]; l <- e[e$Layak, ]
+  data.frame(Indeks = k,
+             Terbaik_AIC = e$Model[which.min(e$AIC)],
+             Terbaik_BIC = e$Model[which.min(e$BIC)],
+             Terbaik_LogLik = e$Model[which.max(e$LogLik)],
+             Terpilih_BIC_layak = l$Model[which.min(l$BIC)])
+}))
+simpan(terbaik, "model_terpilih")
+tampil(terbaik)
+```
+
+## Gaussian dibandingkan Student-t
+
+Selisih BIC bernilai negatif jika Student-t lebih baik.
+
+```{r banding}
+banding <- do.call(rbind, lapply(NAMA, function(k) do.call(rbind, lapply(names(VAR_MODEL), function(vm) {
+  b <- function(ds) tab_eval$BIC[tab_eval$Indeks == k & tab_eval$Model == paste0(vm, "-", ds)]
+  data.frame(Indeks = k, Model_varians = vm, BIC_Gaussian = b("Gaussian"),
+             BIC_Student_t = b("Student-t"), Selisih_t_minus_Gaussian = b("Student-t") - b("Gaussian"))
+}))))
+simpan(banding, "banding_distribusi")
+tampil(banding, 2)
+```
+
+## Uji asimetri (γ = 0): Wald dan rasio likelihood
+
+```{r asimetri}
+uji_lr <- do.call(rbind, lapply(NAMA, function(k) do.call(rbind, lapply(names(DIST), function(ds) {
+  e <- function(vm) tab_eval[tab_eval$Indeks == k & tab_eval$Model == paste0(vm, "-", ds), ]
+  LR <- 2 * (e("GJR-GARCH")$LogLik - e("GARCH")$LogLik)
+  p  <- pchisq(max(LR, 0), df = 1, lower.tail = FALSE)
+  data.frame(Indeks = k, Distribusi = ds, gamma = e("GJR-GARCH")$gamma,
+             p_Wald = e("GJR-GARCH")$gamma_p, LR = LR, p_LR = p,
+             Keputusan_LR = ifelse(p < ALPHA, "Tolak H0: asimetri signifikan", "Gagal tolak H0"))
+}))))
+simpan(uji_lr, "uji_LR_gamma")
+tampil(uji_lr, 4)
+```
+
+## Diagnostik residual terstandarisasi
+
+Model dinilai memadai bila tidak ada p-value di bawah 5%.
+
+```{r diagnostik}
+tampil(tab_diag, 3)
+```
+
+# Volatilitas bersyarat antarindeks
+
+Volatilitas tahunan = akar dari (rata-rata σ² × 252).
+
+```{r volatilitas, fig.height=11}
+vol_rows <- list(); sig <- list()
+for (k in NAMA) {
+  nm <- terbaik$Terpilih_BIC_layak[terbaik$Indeks == k]
+  f  <- hasil[[paste(k, nm)]]; s <- as.numeric(sigma(f)); sig[[k]] <- s
+  vol_rows[[length(vol_rows) + 1]] <- data.frame(
+    Indeks = k, Model_terpilih = nm, Rata2_varians = mean(s^2),
+    Vol_tahunan_persen = sqrt(mean(s^2) * HARI_THN),
+    Vol_harian_maks = max(s), Tanggal_maks = as.character(tgl[which.max(s)]))
+}
+tab_vol <- do.call(rbind, vol_rows)
+simpan(tab_vol, "volatilitas_antarindeks")
+
+par(mfrow = c(5, 1), mar = c(2.5, 4, 2, 1))
+for (k in NAMA) plot(tgl, sig[[k]], type = "l", col = "#1f77b4", xlab = "", ylab = k,
+                     main = if (k == NAMA[1]) "Volatilitas bersyarat harian (%) model terpilih" else "")
+tampil(tab_vol, 3)
+```
+
+## Kurva dampak berita (GJR-GARCH-Student-t)
+
+```{r news-impact}
+par(mfrow = c(1, 1), mar = c(4, 4, 3, 1))
+e_grid <- seq(-5, 5, length.out = 201)
+kol <- c("#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd")
+plot(NULL, xlim = c(-5, 5), ylim = c(0.5, 5.5), xlab = "Kejutan e(t-1) (%)",
+     ylab = "Varians bersyarat", main = "News impact curve GJR-GARCH-Student-t")
+for (i in seq_along(NAMA)) {
+  f <- hasil[[paste(NAMA[i], "GJR-GARCH-Student-t")]]; cf <- coef(f)
+  s2 <- cf["omega"] + (cf["alpha1"] + cf["gamma1"] * (e_grid < 0)) * e_grid^2 +
+    cf["beta1"] * mean(as.numeric(sigma(f))^2)
+  lines(e_grid, s2, col = kol[i], lwd = 2)
+}
+legend("topright", NAMA, col = kol, lwd = 2, bty = "n")
+```
+
+# Uji kekokohan: persamaan mean AR(1)
+
+Seluruh model diestimasi ulang dengan mean AR(1); dilihat apakah model dengan BIC terendah berubah.
+
+```{r robust}
+rob <- do.call(rbind, lapply(NAMA, function(k) {
+  bic <- sapply(names(VAR_MODEL), function(vm) sapply(names(DIST), function(ds) {
+    f <- fit_model(ret[[k]], vm, ds, ar = 1)
+    if (is.null(f)) NA else -2 * as.numeric(likelihood(f)) + length(coef(f)) * log(length(ret[[k]]))
+  }))
+  idx <- which(bic == min(bic, na.rm = TRUE), arr.ind = TRUE)[1, ]
+  ar1 <- paste0(colnames(bic)[idx[2]], "-", rownames(bic)[idx[1]])
+  konst <- terbaik$Terbaik_BIC[terbaik$Indeks == k]
+  data.frame(Indeks = k, Terbaik_BIC_mean_konstan = konst, Terbaik_BIC_mean_AR1 = ar1,
+             Sama = identical(konst, ar1))
+}))
+simpan(rob, "robust_AR1")
+tampil(rob)
+```
+
+# Pemilihan orde (hyperparameter tuning)
+
+Orde (p, q) dibandingkan dengan BIC pada GARCH dan GJR-GARCH berinovasi Student-t.
+
+```{r orde}
+ORDE <- list(c(1, 1), c(1, 2), c(2, 1), c(2, 2))
+rows <- list()
+for (k in NAMA) for (vm in names(VAR_MODEL)) for (o in ORDE) {
+  spec <- ugarchspec(variance.model = list(model = VAR_MODEL[[vm]], garchOrder = o),
+                     mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+                     distribution.model = "std")
+  f <- tryCatch(ugarchfit(spec, data = ret[[k]], solver = "hybrid"), error = function(e) NULL)
+  bic <- if (is.null(f) || f@fit$convergence != 0) NA else
+    -2 * as.numeric(likelihood(f)) + length(coef(f)) * log(nrow(ret))
+  rows[[length(rows) + 1]] <- data.frame(Indeks = k, Model = vm,
+                                         Orde = paste0("(", o[1], ",", o[2], ")"), BIC = bic)
+}
+tab_orde <- do.call(rbind, rows)
+simpan(tab_orde, "orde_model")
+tampil(reshape(tab_orde, idvar = c("Indeks", "Model"), timevar = "Orde", direction = "wide"), 2)
+```
+
+# Evaluasi peramalan out-of-sample
+
+Parameter diestimasi pada data latih, lalu varians bersyarat satu langkah ke depan dihitung pada data uji dengan parameter tetap. Proksi varians sebenarnya adalah (r - rata-rata latih)\^2. Ukuran kesalahan: MSE dan QLIKE (lebih kecil lebih baik).
+
+```{r oos}
+rows <- list()
+for (k in NAMA) {
+  x <- ret[[k]]; proxy <- (x[idx_te] - mean(x[idx_tr]))^2
+  for (vm in names(VAR_MODEL)) for (ds in names(DIST)) {
+    f <- fit_model(x[idx_tr], vm, ds)
+    if (is.null(f)) next
+    spec <- ugarchspec(variance.model = list(model = VAR_MODEL[[vm]], garchOrder = c(1, 1)),
+                       mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+                       distribution.model = DIST[[ds]])
+    setfixed(spec) <- as.list(coef(f))
+    s2 <- as.numeric(sigma(ugarchfilter(spec, data = x)))[idx_te]^2
+    rows[[length(rows) + 1]] <- data.frame(Indeks = k, Model = paste0(vm, "-", ds),
+                                           MSE = mean((proxy - s2)^2), QLIKE = mean(log(s2) + proxy / s2))
+  }
+}
+tab_oos <- do.call(rbind, rows)
+simpan(tab_oos, "evaluasi_oos")
+tab_oos_best <- do.call(rbind, lapply(NAMA, function(k) {
+  d <- tab_oos[tab_oos$Indeks == k, ]
+  data.frame(Indeks = k, Terbaik_MSE = d$Model[which.min(d$MSE)],
+             Terbaik_QLIKE = d$Model[which.min(d$QLIKE)],
+             Terbaik_BIC_dalam_sampel = terbaik$Terbaik_BIC[terbaik$Indeks == k])
+}))
+tampil(tab_oos_best)
+tampil(tab_oos, 4)
+```
+
+# Kesimpulan
+
+- Student-t lebih baik daripada Gaussian pada semua model dan indeks.
+- GJR-GARCH-Student-t terpilih (BIC) untuk SRI-KEHATI, ESGQKEHATI, ESGSKEHATI, dan IHSG; GARCH-Student-t untuk IDXESGL dengan selisih BIC kecil.
+- Orde (1,1) terbaik menurut BIC (periksa tabel orde); hasil tidak berubah dengan mean AR(1).
+- Pada data uji, keunggulan model terpilih tidak konsisten antar indeks (lihat tabel out-of-sample).
+
+# Informasi sesi
+
+Catat versi R dan paket untuk Subbab Perangkat Lunak pada laporan.
+
+```{r sesi}
+sessionInfo()
+```

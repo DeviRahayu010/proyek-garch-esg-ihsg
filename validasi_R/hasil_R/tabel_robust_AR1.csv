@@ -1,0 +1,6 @@
+"Indeks","Terbaik_BIC_mean_konstan","Terbaik_BIC_mean_AR1","Sama"
+"SRI-KEHATI","GJR-GARCH-Student-t","GJR-GARCH-Student-t",TRUE
+"ESGQKEHATI","GJR-GARCH-Student-t","GJR-GARCH-Student-t",TRUE
+"ESGSKEHATI","GJR-GARCH-Student-t","GJR-GARCH-Student-t",TRUE
+"IDXESGL","GARCH-Student-t","GARCH-Student-t",TRUE
+"IHSG","GJR-GARCH-Student-t","GJR-GARCH-Student-t",TRUE
