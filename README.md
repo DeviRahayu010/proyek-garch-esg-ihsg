@@ -22,3 +22,7 @@ streamlit run app/dashboard.py
 uvicorn api.main:app --reload       # dokumentasi di /docs
 ```
 Hasil bersifat historis dan bukan rekomendasi investasi.
+
+## Dashboard
+https://garch-esg-ihsg-kelompok5.streamlit.app
+
